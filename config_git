@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+# -----------------------------
+# Usage:
+#   ./config_git.sh "Your Name" "you@mail.com"
+#   or run without args and it will prompt
+# -----------------------------
+
+NAME="${1:-}"
+EMAIL="${2:-}"
+
+if [[ -z "$NAME" ]]; then
+  read -rp "Git user.name: " NAME
+fi
+
+if [[ -z "$EMAIL" ]]; then
+  read -rp "Git user.email: " EMAIL
+fi
+
+echo "Configuring git..."
+
+# -----------------------------
+# Identity
+# -----------------------------
+git config --global user.name "$NAME"
+git config --global user.email "$EMAIL"
+
+# -----------------------------
+# Core behavior
+# -----------------------------
+git config --global init.defaultBranch main
+git config --global pull.rebase false
+git config --global fetch.prune true
+git config --global rebase.autoStash true
+
+# -----------------------------
+# Better defaults
+# -----------------------------
+git config --global core.editor "nvim"
+git config --global core.autocrlf input
+git config --global color.ui auto
+git config --global core.pager "delta"
+git config --global interactive.diffFilter "delta --color-only"
+git config --global rerere.enabled true
+
+# -----------------------------
+# Aliases
+# -----------------------------
+git config --global alias.st "status -sb"
+git config --global alias.ci "commit"
+git config --global alias.co "checkout"
+git config --global alias.br "branch"
+git config --global alias.last "log -1 HEAD"
+git config --global alias.lg "log --graph --oneline --decorate --all"
+git config --global alias.unstage "restore --staged"
+git config --global alias.amend "commit --amend --no-edit"
+git config --global alias.wip "commit -am 'WIP'"
+git config --global alias.fixup "commit --fixup"
+git config --global alias.squash "rebase -i --autosquash"
+
+# Pretty log alias (very useful)
+git config --global alias.ll \
+"log --graph --pretty=format:'%C(yellow)%h%Creset %Cgreen(%cr)%Creset %C(bold blue)<%an>%Creset %s' --abbrev-commit"
+
+
+
+# -----------------------------
+# Push behavior
+# -----------------------------
+git config --global push.default simple
+git config --global push.autoSetupRemote true
+
+echo "Done."
+echo
+echo "Current git config:"
+git config --global --list
+
