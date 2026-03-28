@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# tmuxsess: interactive tmux session manager using fzf
+# - Stores session definitions in a simple YAML-like file
+# - Supports creating/editing/deleting sessions
+# - Creates tmux sessions with N windows and per-window directories
+
+CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/tmuxsess/sessions.conf"
+DEFAULT_SESSION_NAME="default"
+DEFAULT_DIR="$HOME"
+
+require() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "Missing dependency: $1" >&2
+    exit 1
+  }
+}
+
+require tmux
+require fzf
+
+mkdir -p "$(dirname "$CONFIG_FILE")"
+
+# -----------------------------
+# Config format (very simple):
+#
+# session:<name>
+# window:<index>|<window_name>|<dir>
+#
+# Example:
+# session:default
+# window:1|main|/home/user
+# session:work
+# window:1|api|/home/user/dev/api
+# window:2|infra|/home/user/dev/infra
+# -----------------------------
+
+ensure_default_config() {
+  if [[ ! -f "$CONFIG_FILE" ]]; then
+    cat >"$CONFIG_FILE" <<EOF
+session:${DEFAULT_SESSION_NAME}
+window:1|main|${DEFAULT_DIR}
+EOF
+  fi
+}
+
+list_sessions() {
+  awk -F: '/^session:/{print $2}' "$CONFIG_FILE"
+}
+
+read_session_windows() {
+  local name="$1"
+  awk -v s="session:${name}" '
+    $0==s {in_block=1; next}
+    /^session:/ {in_block=0}
+    in_block && /^window:/ {sub(/^window:/, "", $0); print $0}
+  ' "$CONFIG_FILE"
+}
+
+session_exists() {
+  local name="$1"
+  grep -q "^session:${name}$" "$CONFIG_FILE"
+}
+
+tmux_has_session() {
+  local name="$1"
+  tmux has-session -t "$name" >/dev/null 2>&1
+}
+
+pick_dir() {
+  # Default: list directories under $HOME up to depth 4.
+  # Adjust as you like (e.g., $REPOS_ROOT).
+  find "$HOME" -maxdepth 4 -type d 2>/dev/null \
+    | sed "s|^$HOME|~|" \
+    | fzf --prompt="Directory > " --height=40% --reverse \
+    | sed "s|^~|$HOME|"
+}
+
+prompt() {
+  local msg="$1"
+  local default="${2:-}"
+  local out
+  if [[ -n "$default" ]]; then
+    read -rp "$msg [$default]: " out
+    echo "${out:-$default}"
+  else
+    read -rp "$msg: " out
+    echo "$out"
+  fi
+}
+
+create_session_interactive() {
+  local name
+  while true; do
+    name="$(prompt "New session name")"
+    [[ -n "$name" ]] || continue
+    if session_exists "$name"; then
+      echo "Session '$name' already exists in config." >&2
+      continue
+    fi
+    break
+  done
+
+  local n
+  while true; do
+    n="$(prompt "Number of windows" "1")"
+    [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 )) && break
+    echo "Please enter a positive integer." >&2
+  done
+
+  {
+    echo "session:${name}"
+    for ((i=1; i<=n; i++)); do
+      local wname dir
+      wname="$(prompt "Window $i name" "win${i}")"
+      echo "Pick directory for window $i ($wname) ..."
+      dir="$(pick_dir || true)"
+      if [[ -z "$dir" ]]; then
+        dir="$DEFAULT_DIR"
+      fi
+      echo "window:${i}|${wname}|${dir}"
+    done
+  } >>"$CONFIG_FILE"
+
+  echo "Saved session '${name}' to config."
+}
+
+delete_session_interactive() {
+  local name="$1"
+  [[ -n "$name" ]] || return 0
+  if [[ "$name" == "$DEFAULT_SESSION_NAME" ]]; then
+    echo "Refusing to delete default session." >&2
+    return 1
+  fi
+
+  awk -v s="session:${name}" '
+    BEGIN{skip=0}
+    $0==s {skip=1; next}
+    /^session:/ {skip=0}
+    skip==0 {print}
+  ' "$CONFIG_FILE" >"${CONFIG_FILE}.tmp"
+  mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+
+  echo "Deleted session '${name}' from config."
+}
+
+edit_session_in_editor() {
+  local editor="${EDITOR:-nvim}"
+  "$editor" "$CONFIG_FILE"
+}
+
+build_tmux_session() {
+  local name="$1"
+  local windows
+  windows="$(read_session_windows "$name")"
+
+  if [[ -z "$windows" ]]; then
+    echo "No windows defined for session '$name'." >&2
+    return 1
+  fi
+
+  # Create detached session with the first window
+  local first
+  first="$(echo "$windows" | head -n1)"
+  local idx wname dir
+  IFS='|' read -r idx wname dir <<<"$first"
+
+  tmux new-session -d -s "$name" -n "$wname" -c "$dir"
+
+  # Add remaining windows
+  echo "$windows" | tail -n +2 | while IFS='|' read -r idx wname dir; do
+    tmux new-window -t "$name" -n "$wname" -c "$dir"
+  done
+}
+
+attach_or_switch() {
+  local name="$1"
+  if [[ -z "${TMUX:-}" ]]; then
+    tmux attach -t "$name"
+  else
+    tmux switch-client -t "$name"
+  fi
+}
+
+open_session() {
+  local name="$1"
+  if [[ -z "$name" ]]; then
+    echo "No session selected." >&2
+    exit 1
+  fi
+
+  if ! tmux_has_session "$name"; then
+    # If not running, create from config
+    if ! session_exists "$name"; then
+      echo "Session '$name' not found in config." >&2
+      exit 1
+    fi
+    build_tmux_session "$name"
+  fi
+
+  attach_or_switch "$name"
+}
+
+main_menu() {
+  local sessions
+  sessions="$(list_sessions | sort -u)"
+
+  local choice
+  choice="$(
+    {
+      echo "Open session…"
+      echo "Create new session…"
+      echo "Edit sessions.conf…"
+      echo "Delete session…"
+      echo "—"
+      echo "$sessions"
+    } | fzf --prompt="tmuxsess > " --height=60% --reverse
+  )"
+
+  case "$choice" in
+    "Open session…")
+      local s
+      s="$(echo "$sessions" | fzf --prompt="Open > " --height=60% --reverse)"
+      open_session "$s"
+      ;;
+    "Create new session…")
+      create_session_interactive
+      main_menu
+      ;;
+    "Edit sessions.conf…")
+      edit_session_in_editor
+      main_menu
+      ;;
+    "Delete session…")
+      local s
+      s="$(echo "$sessions" | fzf --prompt="Delete > " --height=60% --reverse)"
+      delete_session_interactive "$s"
+      main_menu
+      ;;
+    "—"|"" )
+      exit 0
+      ;;
+    *)
+      # User picked a session name directly
+      open_session "$choice"
+      ;;
+  esac
+}
+
+ensure_default_config
+main_menu
+
