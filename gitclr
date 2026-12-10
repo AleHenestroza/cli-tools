@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# gitclr - Git branch cleaner
+#
+# Deletes all local branches except `main` and the currently checked out one.
+# Lists them and asks for confirmation first (skip with -y).
+# ==============================================================================
+
+set -eo pipefail
+
+git rev-parse --git-dir >/dev/null 2>&1 || { echo "gitclr: not a git repository" >&2; exit 1; }
+
+yes=0
+[ "$1" = "-y" ] && yes=1
+
+current=$(git symbolic-ref --short -q HEAD || true)
+
+branches=()
+while IFS= read -r b; do
+  [ "$b" = "main" ] || [ "$b" = "$current" ] && continue
+  branches+=("$b")
+done < <(git for-each-ref --format='%(refname:short)' refs/heads)
+
+if [ ${#branches[@]} -eq 0 ]; then
+  echo "Nothing to delete."
+  exit 0
+fi
+
+echo "Branches to delete (keeping main${current:+ and $current}):"
+printf '  %s\n' "${branches[@]}"
+
+if [ "$yes" -ne 1 ]; then
+  read -r -p "Delete ${#branches[@]} branch(es)? [y/N] " ans
+  [[ "$ans" =~ ^[Yy]$ ]] || { echo "Aborted."; exit 0; }
+fi
+
+git branch -D "${branches[@]}"

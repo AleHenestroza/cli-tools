@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# gitco - Git Checkout picker
+#
+# Lists local branches in fzf (left) with the short git log of the highlighted
+# branch (right). Enter checks out the selected branch.
+# ==============================================================================
+
+set -eo pipefail
+
+git rev-parse --git-dir >/dev/null 2>&1 || { echo "gitco: not a git repository" >&2; exit 1; }
+command -v fzf >/dev/null || { echo "gitco: fzf is required" >&2; exit 1; }
+
+branch=$(
+  git for-each-ref --sort=-committerdate --format='%(HEAD) %(refname:short)' refs/heads |
+    fzf --ansi --no-sort --reverse \
+        --prompt='branch> ' \
+        --header='enter: checkout | ctrl-/: toggle preview' \
+        --preview-window='right,60%,border-left' \
+        --bind='ctrl-/:toggle-preview' \
+        --preview='git log --color=always --graph --date=relative --pretty=format:"%C(yellow)%h%C(reset) %C(green)%ad%C(reset) %C(bold blue)%an%C(reset) %s%C(auto)%d%C(reset)" -n 30 {-1} --' |
+    awk '{print $NF}'
+) || exit 0
+
+[ -n "$branch" ] && git checkout "$branch"
