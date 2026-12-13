@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# linksync - Sync script symlinks into ~/.local/bin
+#
+#  1. Removes orphan (broken) symlinks in ~/.local/bin.
+#  2. Symlinks every executable file in this directory that isn't linked yet.
+#
+# Files listed in .linkignore (one name per line, # comments allowed) are skipped.
+# ==============================================================================
+
+set -eo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BIN_DIR="$HOME/.local/bin"
+IGNORE_FILE="$SCRIPT_DIR/.linkignore"
+
+mkdir -p "$BIN_DIR"
+
+# --- 1. Remove orphan symlinks ------------------------------------------------
+for link in "$BIN_DIR"/*; do
+  if [ -L "$link" ] && [ ! -e "$link" ]; then
+    rm "$link"
+    echo "removed orphan: $(basename "$link")"
+  fi
+done
+
+# --- 2. Link missing scripts --------------------------------------------------
+ignored() {
+  [ -f "$IGNORE_FILE" ] || return 1
+  grep -v '^\s*#' "$IGNORE_FILE" | sed 's/^\s*//; s/\s*$//' | grep -Fxq -- "$1"
+}
+
+for file in "$SCRIPT_DIR"/*; do
+  name="$(basename "$file")"
+  [ -f "$file" ] && [ -x "$file" ] || continue
+  ignored "$name" && continue
+
+  target="$BIN_DIR/$name"
+  if [ -L "$target" ]; then
+    if [ "$(readlink -f "$target")" = "$(readlink -f "$file")" ]; then
+      continue
+    fi
+    echo "skipped $name: symlink exists pointing elsewhere" >&2
+  elif [ -e "$target" ]; then
+    echo "skipped $name: a non-symlink file already exists in $BIN_DIR" >&2
+  else
+    ln -s "$file" "$target"
+    echo "linked: $name"
+  fi
+done
