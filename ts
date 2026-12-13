@@ -77,9 +77,12 @@ get_directories() {
     # The scripts directory itself is a project
     [[ -d "$dev/scripts" ]] && dirs+=("$dev/scripts")
 
-    # Subdirectories directly under gamedev and mcps (excluding hidden)
+    # The citadel directory itself is a project, as are its subdirectories
+    [[ -d "$dev/citadel" ]] && dirs+=("$dev/citadel")
+
+    # Subdirectories directly under citadel, gamedev and mcps (excluding hidden)
     local root
-    for root in "$dev/gamedev" "$dev/mcps"; do
+    for root in "$dev/citadel" "$dev/gamedev" "$dev/mcps"; do
         [[ -d "$root" ]] || continue
         while IFS= read -r d; do
             [[ -n "$d" ]] && dirs+=("$d")
@@ -123,7 +126,7 @@ preview_session() {
         printf "\033[1;34m╔══════════════════════════════════════════════════════════════╗\033[0m\n"
         printf "\033[1;34m║\033[0m  \033[1;32m+ CREATE NEW TMUX SESSION\033[0m                                   \033[1;34m║\033[0m\n"
         printf "\033[1;34m╚══════════════════════════════════════════════════════════════╝\033[0m\n\n"
-        echo -e "Select this option to choose directories from \033[33m~/Development/scripts\033[0m, \033[33mgamedev\033[0m and \033[33mmcps\033[0m."
+        echo -e "Select this option to choose directories from \033[33m~/Development/scripts\033[0m, \033[33mcitadel\033[0m, \033[33mgamedev\033[0m and \033[33mmcps\033[0m."
         echo -e "Each selected directory will become a separate window in the new session.\n"
         echo -e "\033[1;36mWorkflow:\033[0m"
         echo -e "  1. Select 1 or more project directories (use \033[1;33mTAB\033[0m to multi-select)"
@@ -210,7 +213,7 @@ create_new_session() {
     dir_list=$(get_directories)
 
     if [[ -z "$dir_list" ]]; then
-        echo -e "\033[31mNo directories found under ~/Development/{scripts,gamedev,mcps}.\033[0m" >&2
+        echo -e "\033[31mNo directories found under ~/Development/{scripts,citadel,gamedev,mcps}.\033[0m" >&2
         return 1
     fi
 
