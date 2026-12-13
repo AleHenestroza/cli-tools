@@ -14,6 +14,9 @@ export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT_PATH="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
 
+# Config file listing the project directories (override with $TS_CONFIG)
+CONFIG_FILE="${TS_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/ts/config}"
+
 # ------------------------------------------------------------------------------
 # Dependency Verification
 # ------------------------------------------------------------------------------
@@ -27,7 +30,7 @@ check_dependencies() {
     fi
     if [[ ${#missing[@]} -gt 0 ]]; then
         echo -e "\033[1;31mError: Missing required tool(s): ${missing[*]}\033[0m" >&2
-        echo "Please install them via your package manager (e.g., sudo zypper install tmux fzf)." >&2
+        echo "Please install them via your package manager." >&2
         exit 1
     fi
 }
@@ -68,31 +71,141 @@ generate_random_name() {
 }
 
 # ------------------------------------------------------------------------------
+# Configuration
+# ------------------------------------------------------------------------------
+# Write a commented template on first run
+ensure_config() {
+    [[ -e "$CONFIG_FILE" ]] && return 0
+
+    mkdir -p "$(dirname "$CONFIG_FILE")"
+    cat > "$CONFIG_FILE" << 'EOF'
+# ts - project directories
+#
+# One entry per line. Paths must be absolute or start with ~
+# Directories that don't exist on this computer are skipped.
+#
+#   project <dir>   list <dir> itself
+#   parent  <dir>   list each subdirectory of <dir> (hidden ones excluded)
+#
+# Use both lines for a directory to get it and its subdirectories.
+# Run "ts --add" (or press CTRL-A inside ts) to add entries interactively.
+
+# project ~/dotfiles
+# parent  ~/Projects
+EOF
+    echo -e "\033[1;36mCreated config file:\033[0m $CONFIG_FILE" >&2
+}
+
+# Expand a leading ~ and drop trailing slashes
+normalize_path() {
+    local path="${1/#\~/$HOME}"
+    while [[ "$path" == ?*/ ]]; do path="${path%/}"; done
+    echo "$path"
+}
+
+# ------------------------------------------------------------------------------
 # Directory Listing for Session Creation
 # ------------------------------------------------------------------------------
 get_directories() {
-    local dev="$HOME/Development"
+    [[ -r "$CONFIG_FILE" ]] || return 0
+
     local dirs=()
+    local kind path d
+    while read -r kind path || [[ -n "$kind" ]]; do
+        [[ -z "$kind" || "$kind" == \#* ]] && continue
 
-    # The scripts directory itself is a project
-    [[ -d "$dev/scripts" ]] && dirs+=("$dev/scripts")
+        path="$(normalize_path "$path")"
 
-    # The citadel directory itself is a project, as are its subdirectories
-    [[ -d "$dev/citadel" ]] && dirs+=("$dev/citadel")
+        if [[ "$kind" != "project" && "$kind" != "parent" ]] || [[ "$path" != /* ]]; then
+            echo -e "\033[33mIgnoring invalid config line:\033[0m $kind $path" >&2
+            continue
+        fi
+        [[ -d "$path" ]] || continue
 
-    # Subdirectories directly under citadel, gamedev and mcps (excluding hidden)
-    local root
-    for root in "$dev/citadel" "$dev/gamedev" "$dev/mcps"; do
-        [[ -d "$root" ]] || continue
-        while IFS= read -r d; do
-            [[ -n "$d" ]] && dirs+=("$d")
-        done < <(find "$root" -mindepth 1 -maxdepth 1 -type d ! -name ".*" 2>/dev/null | sort)
-    done
+        if [[ "$kind" == "project" ]]; then
+            dirs+=("$path")
+        else
+            while IFS= read -r d; do
+                [[ -n "$d" ]] && dirs+=("$d")
+            done < <(find "${path%/}/" -mindepth 1 -maxdepth 1 -type d ! -name ".*" 2>/dev/null | sed 's|//*|/|g' | sort)
+        fi
+    done < "$CONFIG_FILE"
 
-    # Output formatted with ~
+    [[ ${#dirs[@]} -eq 0 ]] && return 0
+
+    # Output formatted with ~, without duplicates, in config order
     for d in "${dirs[@]}"; do
         echo "${d/#"$HOME"/\~}"
-    done
+    done | awk '!seen[$0]++'
+}
+
+# ------------------------------------------------------------------------------
+# Add Directories to the Config
+# ------------------------------------------------------------------------------
+# Directories under ~, skipping hidden ones and node_modules
+list_home_dirs() {
+    find "$HOME" -mindepth 1 -maxdepth "${TS_SCAN_DEPTH:-4}" \
+        \( -name ".*" -o -name node_modules \) -prune -o -type d -print 2>/dev/null |
+        while IFS= read -r d; do
+            echo "~${d#"$HOME"}"
+        done
+}
+
+config_has() {
+    local want_kind="$1" want_path="$2" kind path
+    while read -r kind path || [[ -n "$kind" ]]; do
+        [[ "$kind" == "$want_kind" && "$(normalize_path "$path")" == "$want_path" ]] && return 0
+    done < "$CONFIG_FILE"
+    return 1
+}
+
+add_entry() {
+    local kind="$1" path="$2"
+
+    if config_has "$kind" "$(normalize_path "$path")"; then
+        echo -e "\033[33mAlready configured:\033[0m $kind $path"
+        return 0
+    fi
+
+    # Don't glue the entry onto an unterminated last line
+    [[ -s "$CONFIG_FILE" && -n "$(tail -c 1 "$CONFIG_FILE")" ]] && echo >> "$CONFIG_FILE"
+    printf '%-7s %s\n' "$kind" "$path" >> "$CONFIG_FILE"
+    echo -e "\033[32mAdded:\033[0m $kind $path"
+}
+
+add_directories() {
+    ensure_config
+
+    local selected
+    selected=$(fzf \
+        --multi \
+        --height=100% \
+        --reverse \
+        --prompt="Add directories > " \
+        --header="TAB: toggle select | ENTER: confirm | ESC: back" \
+        --preview="\"$SCRIPT_PATH\" --preview-dir {}" \
+        --preview-window="right:60%:border-left" \
+        < <(list_home_dirs)) || return 1
+    [[ -n "$selected" ]] || return 1
+
+    local choice
+    choice=$(printf '%s\n' \
+        $'project\tList the directory itself' \
+        $'parent\tList each of its subdirectories' \
+        $'both\tList the directory and its subdirectories' |
+        fzf \
+            --delimiter=$'\t' \
+            --height=100% \
+            --reverse \
+            --prompt="Add as > " \
+            --header="Selected: ${selected//$'\n'/, }") || return 1
+    choice="${choice%%$'\t'*}"
+
+    local path
+    while IFS= read -r path; do
+        [[ "$choice" == "parent" ]] || add_entry project "$path"
+        [[ "$choice" == "project" ]] || add_entry parent "$path"
+    done <<< "$selected"
 }
 
 # ------------------------------------------------------------------------------
@@ -126,7 +239,8 @@ preview_session() {
         printf "\033[1;34m╔══════════════════════════════════════════════════════════════╗\033[0m\n"
         printf "\033[1;34m║\033[0m  \033[1;32m+ CREATE NEW TMUX SESSION\033[0m                                   \033[1;34m║\033[0m\n"
         printf "\033[1;34m╚══════════════════════════════════════════════════════════════╝\033[0m\n\n"
-        echo -e "Select this option to choose directories from \033[33m~/Development/scripts\033[0m, \033[33mcitadel\033[0m, \033[33mgamedev\033[0m and \033[33mmcps\033[0m."
+        echo -e "Select this option to choose from the directories configured in:"
+        echo -e "\033[33m${CONFIG_FILE/#"$HOME"/\~}\033[0m"
         echo -e "Each selected directory will become a separate window in the new session.\n"
         echo -e "\033[1;36mWorkflow:\033[0m"
         echo -e "  1. Select 1 or more project directories (use \033[1;33mTAB\033[0m to multi-select)"
@@ -135,6 +249,7 @@ preview_session() {
         echo -e "\033[1;36mShortcuts in this menu:\033[0m"
         echo -e "  \033[1;33mENTER\033[0m   Attach to session / Create new"
         echo -e "  \033[1;33mCTRL-N\033[0m  Create new session"
+        echo -e "  \033[1;33mCTRL-A\033[0m  Add directories to the config"
         echo -e "  \033[1;33mCTRL-X\033[0m  Kill selected session"
         echo -e "  \033[1;33mESC\033[0m     Quit"
         return 0
@@ -209,25 +324,35 @@ prompt_session_name() {
 # Create New Session Flow
 # ------------------------------------------------------------------------------
 create_new_session() {
-    local dir_list
-    dir_list=$(get_directories)
+    ensure_config
 
-    if [[ -z "$dir_list" ]]; then
-        echo -e "\033[31mNo directories found under ~/Development/{scripts,citadel,gamedev,mcps}.\033[0m" >&2
-        return 1
-    fi
+    local dir_list output selected
+    while true; do
+        dir_list=$(get_directories)
 
-    # Launch fzf in multi-select mode with 2-panel preview using eza
-    local selected
-    selected=$(echo "$dir_list" | fzf \
-        --multi \
-        --height=100% \
-        --reverse \
-        --prompt="Select directories > " \
-        --header="TAB: toggle select | SHIFT-TAB: unselect | ENTER: confirm | ESC: back" \
-        --preview="\"$SCRIPT_PATH\" --preview-dir {}" \
-        --preview-window="right:60%:border-left") || return 1
+        # Nothing configured yet: go straight to adding directories
+        if [[ -z "$dir_list" ]]; then
+            add_directories || return 1
+            continue
+        fi
 
+        # Launch fzf in multi-select mode with 2-panel preview using eza
+        output=$(echo "$dir_list" | fzf \
+            --multi \
+            --expect=ctrl-a \
+            --height=100% \
+            --reverse \
+            --prompt="Select directories > " \
+            --header=$'TAB: toggle select | SHIFT-TAB: unselect\nENTER: confirm | CTRL-A: add directories | ESC: back' \
+            --preview="\"$SCRIPT_PATH\" --preview-dir {}" \
+            --preview-window="right:60%:border-left") || return 1
+
+        # --expect prints the pressed key on the first line
+        [[ "${output%%$'\n'*}" == "ctrl-a" ]] || break
+        add_directories || true
+    done
+
+    selected="${output#*$'\n'}"
     if [[ -z "$selected" ]]; then
         return 1
     fi
@@ -312,7 +437,7 @@ list_sessions_menu() {
     while true; do
         # Build items list
         local items=()
-        items+=($'+ [Create New Session]\tCreate a new session from ~/Development directories')
+        items+=($'+ [Create New Session]\tCreate a new session from your directories')
 
         if tmux list-sessions >/dev/null 2>&1; then
             while IFS= read -r line; do
@@ -328,11 +453,11 @@ list_sessions_menu() {
         fzf_output=$(echo "$fzf_input" | fzf \
             --delimiter=$'\t' \
             --with-nth=1,2 \
-            --expect=ctrl-n,ctrl-x,ctrl-d \
+            --expect=ctrl-n,ctrl-a,ctrl-x,ctrl-d \
             --height=100% \
             --reverse \
             --prompt="Tmux Sessions > " \
-            --header="ENTER: attach/select | CTRL-N: new session | CTRL-X: kill session | ESC: quit" \
+            --header=$'ENTER: attach/select | CTRL-N: new session\nCTRL-A: add directories | CTRL-X: kill session | ESC: quit' \
             --preview="\"$SCRIPT_PATH\" --preview-session {1}" \
             --preview-window="right:60%:border-left") || exit 0
 
@@ -353,6 +478,12 @@ list_sessions_menu() {
             else
                 continue
             fi
+        fi
+
+        # Handle CTRL-A (Add directories)
+        if [[ "$key" == "ctrl-a" ]]; then
+            add_directories || true
+            continue
         fi
 
         # Handle CTRL-X / CTRL-D (Kill session)
@@ -399,13 +530,31 @@ main() {
         exit 0
     fi
 
+    if [[ "$1" == "--add" ]]; then
+        check_dependencies
+        add_directories || exit 0
+        exit 0
+    fi
+
     if [[ "$1" == "--help" || "$1" == "-h" ]]; then
         cat << 'EOF'
 ts - Tmux Sessionizer
 
 Usage:
   ts               Interactive session manager and session creator
+  ts --add         Add project or parent directories to the config
   ts --help        Show this help message
+
+Configuration:
+  Project directories are read from ~/.config/ts/config
+  (or $XDG_CONFIG_HOME/ts/config, or the file named by $TS_CONFIG).
+  A template is created the first time you open the session creator.
+
+    project <dir>   list <dir> itself
+    parent  <dir>   list each subdirectory of <dir>
+
+  "ts --add" browses directories under ~ (hidden ones and node_modules
+  excluded, 4 levels deep; set $TS_SCAN_DEPTH to change that).
 
 Features:
   • Two-panel fzf interface with real-time previews
@@ -419,6 +568,7 @@ Features:
 Keybindings in Sessions view:
   ENTER            Attach to selected session / Open new session creator
   CTRL-N           Create a new session
+  CTRL-A           Add directories to the config
   CTRL-X / CTRL-D  Kill selected session
   ESC              Quit
 
@@ -426,6 +576,7 @@ Keybindings in Directory view:
   TAB              Toggle directory selection
   SHIFT-TAB        Deselect directory
   ENTER            Confirm selected directories
+  CTRL-A           Add directories to the config
   ESC              Back / Cancel
 EOF
         exit 0
